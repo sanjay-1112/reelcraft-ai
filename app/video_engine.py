@@ -235,21 +235,34 @@ FANCY_TEXT_STYLES: Dict[str, Dict[str, Any]] = {
 }
 
 
+_FONT_CACHE: Dict[Tuple[Any, ...], ImageFont.FreeTypeFont] = {}
+
+
 def _load_fancy_font(style_id: str, size: int) -> ImageFont.FreeTypeFont:
+    key = ("fancy", style_id, size)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
     style = FANCY_TEXT_STYLES.get(style_id, FANCY_TEXT_STYLES["neon_script"])
     win_fonts = Path("C:/Windows/Fonts")
     for fname in style.get("fonts", []):
         p = win_fonts / fname
         if p.exists():
             try:
-                return ImageFont.truetype(str(p), size=size)
+                f = ImageFont.truetype(str(p), size=size)
+                _FONT_CACHE[key] = f
+                return f
             except Exception:
                 pass
-    return _load_font(size=size, bold=True)
+    f = _load_font(size=size, bold=True)
+    _FONT_CACHE[key] = f
+    return f
 
 
 def _load_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
-    """Load a clean TrueType font on Windows/Linux/macOS with fallback."""
+    """Load a clean TrueType font on Windows/Linux/macOS with fallback (cached)."""
+    key = ("base", size, bold)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
     candidates = (
         ["segoeuib.ttf", "arialbd.ttf", "calibrib.ttf", "tahomabd.ttf", "DejaVuSans-Bold.ttf"]
         if bold
@@ -260,14 +273,20 @@ def _load_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
         p = win_fonts / name
         if p.exists():
             try:
-                return ImageFont.truetype(str(p), size=size)
+                f = ImageFont.truetype(str(p), size=size)
+                _FONT_CACHE[key] = f
+                return f
             except Exception:
                 pass
         try:
-            return ImageFont.truetype(name, size=size)
+            f = ImageFont.truetype(name, size=size)
+            _FONT_CACHE[key] = f
+            return f
         except Exception:
             pass
-    return ImageFont.load_default()
+    f = ImageFont.load_default()
+    _FONT_CACHE[key] = f
+    return f
 
 
 def ensure_sample_videos() -> List[Dict[str, Any]]:
@@ -1251,38 +1270,142 @@ def render_beautified_reel(
         )
     )
 
-    # Up to 60 full seconds at 15 FPS = 900 frames (prevents cutting off long Reels at 6s!)
-    num_out_frames = max(12, min(900, int(round(clip_duration * out_fps))))
-    timestamps = np.linspace(start_sec, end_sec, num=num_out_frames)
+    # Precompute beautify parameters & vignette mask ONCE (10x faster than rebuilding per frame!)
+    preset_cfg = BEAUTIFY_PRESETS.get(preset_id, BEAUTIFY_PRESETS["warm_glow"]).copy()
+    if custom_adjustments:
+        preset_cfg.update({k: v for k, v in custom_adjustments.items() if v is not None})
+    b_factor = float(preset_cfg.get("brightness", 1.08))
+    c_factor = float(preset_cfg.get("contrast", 1.12))
+    s_factor = float(preset_cfg.get("saturation", 1.20))
+    warmth = float(preset_cfg.get("warmth", 10.0))
+    vig_strength = float(preset_cfg.get("vignette", 0.15))
 
+    y_g, x_g = np.ogrid[:out_h, :out_w]
+    cy, cx = out_h / 2.0, out_w / 2.0
+    max_d = math.sqrt(cx * cx + cy * cy)
+    dist = np.sqrt((x_g - cx) ** 2 + (y_g - cy) ** 2) / max_d
+    vig_mask = (1.0 - vig_strength * (dist ** 2.2)).astype(np.float32)[:, :, np.newaxis]
+
+    # Precompute OpenCV color gain/bias in BGR space
+    alpha_bc = np.float32(b_factor * c_factor)
+    beta_bc = np.float32(128.0 * (1.0 - c_factor))
+    warm_bgr = np.array([-warmth * 0.75, warmth * 0.35, warmth], dtype=np.float32)
+
+    # Cache rendered RGBA overlay images by state tuple (draws text ~4 times instead of 900 times!)
+    overlay_cache: Dict[Tuple[bool, str, bool], Tuple[np.ndarray, np.ndarray]] = {}
+
+    def _get_overlay_bgr_alpha(show_hook: bool, cap_text: str, show_cta: bool) -> Tuple[np.ndarray, np.ndarray]:
+        key = (show_hook, cap_text, show_cta)
+        if key in overlay_cache:
+            return overlay_cache[key]
+        blank = Image.new("RGB", (out_w, out_h), (0, 0, 0))
+        ov_rgba = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+        # Render into transparent RGBA using existing overlay renderer on a dummy transparent canvas
+        ts_fake = 0.5 if show_hook else 99.0
+        caps_fake = [{"start": 0.0, "end": 999.0, "text": cap_text}] if cap_text else []
+        # Extract alpha/color accurately by rendering on black and white backgrounds (fast since cached!)
+        comp_black = np.array(
+            _draw_reel_overlays(
+                blank,
+                timestamp=ts_fake,
+                hook_text=hook_text if show_hook else "",
+                business_name=business_name,
+                timed_captions=caps_fake,
+                cta_badge=cta_badge if show_cta else "",
+                custom_overlay_text=custom_overlay_text,
+                fancy_text_style=fancy_text_style,
+                fancy_text_position=fancy_text_position,
+            ),
+            dtype=np.float32,
+        )
+        white = Image.new("RGB", (out_w, out_h), (255, 255, 255))
+        comp_white = np.array(
+            _draw_reel_overlays(
+                white,
+                timestamp=ts_fake,
+                hook_text=hook_text if show_hook else "",
+                business_name=business_name,
+                timed_captions=caps_fake,
+                cta_badge=cta_badge if show_cta else "",
+                custom_overlay_text=custom_overlay_text,
+                fancy_text_style=fancy_text_style,
+                fancy_text_position=fancy_text_position,
+            ),
+            dtype=np.float32,
+        )
+        alpha = np.clip(1.0 - np.mean(comp_white - comp_black, axis=2) / 255.0, 0.0, 1.0)[:, :, np.newaxis]
+        ov_bgr = comp_black[:, :, ::-1]  # already premultiplied by alpha
+        overlay_cache[key] = (ov_bgr, (1.0 - alpha).astype(np.float32))
+        return overlay_cache[key]
+
+    # Single initial seek + FAST sequential frame reads (avoids 900 expensive FFmpeg seeks!)
+    start_frame_idx = max(0, int(start_sec * src_fps))
+    end_frame_idx = min(total_frames - 1, int(end_sec * src_fps)) if total_frames > 0 else int(end_sec * src_fps)
+    num_out_frames = max(12, min(900, int(round(clip_duration * out_fps))))
+    target_ratio = out_w / out_h
+    frame_step = max(1.0, src_fps / out_fps)
+
+    if start_frame_idx > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame_idx)
+
+    cur_src_idx = start_frame_idx
+    next_emit_idx = float(start_frame_idx)
     frames_written = 0
-    for ts in timestamps:
-        src_idx = min(max(0, int(ts * src_fps)), max(0, total_frames - 1))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, src_idx)
+
+    while frames_written < num_out_frames and cur_src_idx <= max(end_frame_idx, start_frame_idx):
         ok, frame_bgr = cap.read()
         if not ok or frame_bgr is None:
+            break
+        if cur_src_idx + 0.001 < next_emit_idx:
+            cur_src_idx += 1
             continue
+        next_emit_idx += frame_step
+        cur_src_idx += 1
 
-        rel_ts = float(ts - start_sec)
-        pil_9x16 = format_frame_9x16(frame_bgr, target_w=out_w, target_h=out_h, crop_mode=crop_mode)
-        pil_beautified = apply_beautify_frame(
-            pil_9x16,
-            preset_id=preset_id,
-            custom_adjustments=custom_adjustments,
-        )
-        pil_final = _draw_reel_overlays(
-            pil_beautified,
-            timestamp=rel_ts,
-            hook_text=hook_text,
-            business_name=business_name,
-            timed_captions=timed_captions,
-            cta_badge=cta_badge if rel_ts >= max(0.0, clip_duration - 2.2) else "",
-            custom_overlay_text=custom_overlay_text,
-            fancy_text_style=fancy_text_style,
-            fancy_text_position=fancy_text_position,
-        )
+        # Fast OpenCV 9:16 crop/resize
+        sh, sw = frame_bgr.shape[:2]
+        src_ratio = sw / sh
+        if crop_mode == "cinema_blur" and src_ratio > target_ratio * 1.05:
+            bg = cv2.resize(frame_bgr, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+            bg = cv2.GaussianBlur(bg, (31, 31), 0)
+            bg = (bg.astype(np.float32) * 0.62).astype(np.uint8)
+            fg_h = max(1, int(out_w / src_ratio))
+            fg = cv2.resize(frame_bgr, (out_w, fg_h), interpolation=cv2.INTER_LINEAR)
+            y_off = (out_h - fg_h) // 2
+            bg[y_off:y_off + fg_h, :] = fg
+            framed = bg
+        else:
+            if src_ratio > target_ratio:
+                nw = int(sh * target_ratio)
+                xs = (sw - nw) // 2
+                cropped = frame_bgr[:, xs:xs + nw]
+            else:
+                nh = int(sw / target_ratio)
+                ys = (sh - nh) // 2
+                cropped = frame_bgr[ys:ys + nh, :]
+            framed = cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
 
-        out_bgr = cv2.cvtColor(np.array(pil_final), cv2.COLOR_RGB2BGR)
+        # Fast vectorized beautify (brightness + contrast + saturation + warmth + vignette)
+        arr = framed.astype(np.float32) * alpha_bc + beta_bc + warm_bgr
+        if abs(s_factor - 1.0) > 0.02:
+            gray_luma = (0.114 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.299 * arr[:, :, 2])[:, :, np.newaxis]
+            arr = gray_luma + (arr - gray_luma) * s_factor
+        if vig_strength > 0.01:
+            arr *= vig_mask
+
+        # Fast cached overlay composite
+        rel_ts = float(frames_written) / out_fps
+        show_hook = bool(hook_text) and rel_ts <= 4.2
+        show_cta = bool(cta_badge) and rel_ts >= max(0.0, clip_duration - 2.2)
+        active_cap = ""
+        for seg in timed_captions:
+            if float(seg.get("start", 0.0)) <= rel_ts <= float(seg.get("end", 99.0)):
+                active_cap = str(seg.get("text", "")).strip()
+                break
+
+        ov_bgr, inv_alpha = _get_overlay_bgr_alpha(show_hook, active_cap, show_cta)
+        out_bgr = np.clip(arr * inv_alpha + ov_bgr, 0, 255).astype(np.uint8)
+
         if writer_mp4.isOpened():
             writer_mp4.write(out_bgr)
         if writer_webm is not None and writer_webm.isOpened():
