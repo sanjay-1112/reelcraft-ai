@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0d0f14" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <title>ReelCraft AI — Simple Video to Instagram Reel</title>
+  <link rel="stylesheet" href="/static/styles.css?v=5.2" />
+</head>
+<body>
+  <!-- Minimal Top Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">⚡</div>
+      <span class="brand-name">ReelCraft AI</span>
+    </div>
+
+    <div class="topbar-actions">
+      <button type="button" class="pill-btn" id="aiSettingsBtn" onclick="openModal('settingsModal')">
+        <span id="aiPillText">🦙 AI Settings</span>
+      </button>
+      <button type="button" class="pill-btn pill-ig" id="igConnectBtn" onclick="openModal('igModal')">
+        <span id="igPillText">🔗 Connect Instagram</span>
+      </button>
+      <button type="button" class="pill-btn hidden" id="installPwaBtn" onclick="installAndroidPwa()">
+        📲 Install App
+      </button>
+    </div>
+  </header>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- MAIN CLEAN CONTAINER -->
+  <main class="container">
+    <!-- STEP 1: UPLOAD VIDEO OR PASTE YOUTUBE LINK -->
+    <section id="stepUpload" class="card upload-card">
+      <div class="hero">
+        <h1>Turn any video into an Instagram Reel</h1>
+        <p>Upload a video or paste a YouTube link. AI creates your 9:16 Reel, headline, thumbnail, caption &amp; hashtags in seconds.</p>
+      </div>
+
+      <!-- Dropzone -->
+      <div class="dropzone" id="dropzone" onclick="document.getElementById('videoFileInput').click()">
+        <input type="file" id="videoFileInput" accept="video/*" hidden onchange="onFileChosen(event)" />
+        <div class="drop-icon" id="dropIcon">🎬</div>
+        <div class="drop-title" id="dropTitle">Tap to upload video or drop it here</div>
+        <div class="drop-sub" id="dropSub">MP4, MOV, WebM • Original audio preserved</div>
+      </div>
+
+      <div class="divider"><span>OR</span></div>
+
+      <!-- YouTube / Video Link -->
+      <div class="url-row">
+        <input
+          type="url"
+          id="videoUrlInput"
+          placeholder="Paste YouTube, Shorts, or direct video link..."
+          oninput="onUrlTyped()"
+        />
+        <button type="button" class="icon-clear hidden" id="clearUrlBtn" onclick="clearSource()" title="Clear">✕</button>
+      </div>
+
+      <!-- Subtle single-row options -->
+      <div class="mini-options">
+        <label class="mini-field">
+          <span>AI Brain</span>
+          <select id="aiEngineSelect">
+            <option value="auto">Auto (Ollama → Gemini → Built-in)</option>
+            <option value="ollama">🦙 Ollama (Free Local LLM)</option>
+            <option value="gemini">✨ Google Gemini (Free Tier)</option>
+            <option value="local">⚡ Built-in Instant AI</option>
+          </select>
+        </label>
+        <label class="mini-field">
+          <span>Category</span>
+          <select id="categorySelect">
+            <option value="auto">Auto-Detect</option>
+            <option value="🎤 Singer / Musician / Vocal Cover">Singer / Musician</option>
+            <option value="🤳 Content Creator / Vlogger">Content Creator / Vlogger</option>
+            <option value="☕ Cafe / Bakery / Food">Cafe / Food Business</option>
+            <option value="👗 Fashion Boutique / Store">Boutique / Retail</option>
+            <option value="💇‍♀️ Salon / Beauty Studio">Salon / Beauty</option>
+            <option value="💃 Dancer / Fitness Coach">Dance / Fitness</option>
+            <option value="🎓 Educator / Coach / Tech">Educator / Coach</option>
+            <option value="🛠️ Local Small Business">Small Business / Service</option>
+          </select>
+        </label>
+      </div>
+
+      <!-- Optional website link to include in caption -->
+      <div class="url-row">
+        <input
+          type="url"
+          id="websiteLinkInput"
+          placeholder="Optional: Add website link for caption (e.g. https://yourshop.com)"
+        />
+      </div>
+
+      <!-- Primary Generate Button -->
+      <button type="button" class="btn-primary-lg" id="generateBtn" onclick="generateReel()">
+        ✨ Generate Reel, Thumbnail &amp; Caption
+      </button>
+
+      <!-- Quick Sample Link (subtle, out of the way) -->
+      <div class="sample-link-row">
+        <span>No video handy?</span>
+        <button type="button" class="text-link" onclick="useQuickSample()">Try a sample clip</button>
+      </div>
+    </section>
+
+    <!-- PROCESSING STATE -->
+    <section id="stepProcessing" class="card processing-card hidden">
+      <div class="spinner"></div>
+      <h2 id="procTitle">Creating your Instagram Reel...</h2>
+      <p id="procSub">Downloading / scanning frames, running AI, and building your cover thumbnail.</p>
+      <div class="progress-track">
+        <div class="progress-fill" id="genProgressFill" style="width: 15%;"></div>
+      </div>
+      <div class="progress-label" id="genProgressPct">15%</div>
+    </section>
+
+    <!-- STEP 2: RESULTS — PREVIEW, EDIT, DOWNLOAD OR PUBLISH -->
+    <section id="stepResult" class="card result-card hidden">
+      <div class="result-header">
+        <div>
+          <h2>Your Reel is ready 🎉</h2>
+          <span class="meta-badge" id="resultAiBadge">AI Ready</span>
+        </div>
+        <button type="button" class="btn-ghost" onclick="startOver()">+ New Video</button>
+      </div>
+
+      <div class="result-grid">
+        <!-- LEFT: 9:16 Video Preview -->
+        <div class="video-col">
+          <div class="reel-frame">
+            <video id="reelPlayer" controls playsinline loop></video>
+          </div>
+          <button type="button" class="btn-ghost btn-sm full-w" id="toggleRawBtn" onclick="toggleRawPreview()">
+            Compare Original
+          </button>
+        </div>
+
+        <!-- RIGHT: Thumbnails, Headline & Caption -->
+        <div class="details-col">
+          <!-- Thumbnail (1 final generated cover) -->
+          <div class="field-block">
+            <div class="label-row">
+              <label>Cover Thumbnail</label>
+            </div>
+            <div class="thumbs-row single-thumb" id="thumbsRow"></div>
+          </div>
+
+          <!-- Headline / Hook -->
+          <div class="field-block">
+            <label for="headlineInput">Headline / Hook</label>
+            <input type="text" id="headlineInput" placeholder="Scroll-stopping headline..." />
+          </div>
+
+          <!-- Caption & Hashtags -->
+          <div class="field-block">
+            <div class="label-row">
+              <label for="captionInput">Instagram Caption &amp; Hashtags</label>
+              <button type="button" class="text-link" onclick="copyCaption()">📋 Copy</button>
+            </div>
+            <textarea id="captionInput" rows="5"></textarea>
+            <a id="captionLinkPreview" href="#" target="_blank" rel="noopener noreferrer" class="hidden" style="font-size:0.8rem; color:#ff7a98; word-break:break-all;"></a>
+          </div>
+
+          <!-- Optional Collapsed Tweak Drawer -->
+          <details class="tweak-drawer">
+            <summary>Optional: Change filter, music, trim or fancy text</summary>
+            <div class="tweak-body">
+              <div class="mini-options">
+                <label class="mini-field">
+                  <span>Filter</span>
+                  <select id="presetSelect">
+                    <option value="warm_glow">Warm Artisan Glow</option>
+                    <option value="creator_vlog">Clean Creator</option>
+                    <option value="concert_stage">Stage Spotlight</option>
+                    <option value="vibrant_pop">Vibrant Pop</option>
+                    <option value="crisp_hd">Crisp HD</option>
+                    <option value="luxury_cinema">Luxury Gold</option>
+                    <option value="fresh_natural">Fresh Daylight</option>
+                  </select>
+                </label>
+                <label class="mini-field">
+                  <span>Background Song</span>
+                  <select id="bgmSelect">
+                    <option value="none">Original Audio Only</option>
+                    <option value="bollywood_romantic">🇮🇳 Bollywood Romantic</option>
+                    <option value="bollywood_party">🇮🇳 Bollywood Party Dhol</option>
+                    <option value="hollywood_cinematic">🎬 Hollywood Cinematic</option>
+                    <option value="hollywood_pop">🌴 Hollywood Pop</option>
+                    <option value="lofi_chill">☕ Lo-Fi Chill</option>
+                    <option value="acoustic_unplugged">🎸 Acoustic Guitar</option>
+                  </select>
+                </label>
+              </div>
+              <div class="mini-options">
+                <label class="mini-field">
+                  <span>Fancy Text Over Video</span>
+                  <input type="text" id="fancyTextInput" placeholder="Optional text on video..." />
+                </label>
+                <label class="mini-field">
+                  <span>Text Style</span>
+                  <select id="fancyStyleSelect">
+                    <option value="neon_script">Neon Cursive</option>
+                    <option value="gold_luxury">Royal Gold Serif</option>
+                    <option value="bollywood_filmy">Bollywood Filmy</option>
+                    <option value="cyber_pop">Bold Neon Outline</option>
+                    <option value="handwritten_aesthetic">Handwritten Note</option>
+                    <option value="pastel_bubble">Pastel Ribbon</option>
+                    <option value="minimal_typewriter">Retro Typewriter</option>
+                  </select>
+                </label>
+              </div>
+              <div class="mini-options">
+                <label class="mini-field">
+                  <span>Start (sec)</span>
+                  <input type="number" id="trimStartInput" min="0" step="0.5" value="0" />
+                </label>
+                <label class="mini-field">
+                  <span>End (sec, max 60)</span>
+                  <input type="number" id="trimEndInput" min="1" max="60" step="0.5" value="60" />
+                </label>
+              </div>
+              <button type="button" class="btn-secondary full-w" id="applyTweaksBtn" onclick="applyTweaks()">
+                🔄 Re-Generate Video with Changes
+              </button>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <!-- CRYSTAL-CLEAR BOTTOM ACTIONS: MANUAL DOWNLOAD OR DIRECT PUBLISH -->
+      <div class="actions-bar">
+        <div class="manual-actions">
+          <a id="downloadReelBtn" href="#" download class="btn-secondary">⬇️ Download Reel</a>
+          <a id="downloadCoverBtn" href="#" download class="btn-secondary">🖼️ Cover</a>
+          <button type="button" class="btn-secondary" onclick="shareToAndroidApp()">📲 Share</button>
+        </div>
+        <button type="button" class="btn-publish" id="publishBtn" onclick="onPublishClick()">
+          🚀 Upload Directly to Instagram
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL 1: CONNECT INSTAGRAM -->
+  <div id="igModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Connect Instagram Account</h3>
+        <button type="button" class="modal-close" onclick="closeModal('igModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="igConnectedBanner" class="banner-ok hidden">
+          <span>🟢 Connected as <strong id="igConnectedHandle">@user</strong></span>
+          <button type="button" class="btn-ghost btn-sm" onclick="disconnectIg()">Disconnect</button>
+        </div>
+
+        <div class="seg-tabs">
+          <button type="button" class="seg-btn active" id="tabCookie" onclick="setIgTab('cookie')">Session Cookie (Fastest)</button>
+          <button type="button" class="seg-btn" id="tabPass" onclick="setIgTab('password')">Username &amp; Password</button>
+        </div>
+
+        <div id="paneCookie" class="modal-fields">
+          <p class="modal-note">
+            In Chrome, open <strong>instagram.com</strong> → press <code>F12</code> → <strong>Application → Cookies</strong> → copy the <code>sessionid</code> value.
+          </p>
+          <input type="password" id="igSessionId" placeholder="Paste sessionid cookie..." />
+          <input type="text" id="igCookieUser" placeholder="Your @username (optional)" />
+        </div>
+
+        <div id="panePass" class="modal-fields hidden">
+          <input type="text" id="igUsername" placeholder="Instagram username" />
+          <input type="password" id="igPassword" placeholder="Instagram password" />
+          <input type="text" id="ig2fa" placeholder="2FA code (if enabled)" />
+        </div>
+
+        <div id="igError" class="banner-err hidden"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn-ghost" onclick="closeModal('igModal')">Cancel</button>
+        <button type="button" class="btn-publish" id="igSubmitBtn" onclick="connectInstagram()">Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: UPLOAD CONFIRMATION & LIVE % PROGRESS -->
+  <div id="publishModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="pubModalTitle">Confirm Instagram Upload</h3>
+        <button type="button" class="modal-close" id="pubModalClose" onclick="closeModal('publishModal')">✕</button>
+      </div>
+      <div class="modal-body" id="pubModalBody"></div>
+      <div class="modal-foot" id="pubModalFoot"></div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: AI SETTINGS (OLLAMA & GEMINI) -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>AI Settings (Free Models)</h3>
+        <button type="button" class="modal-close" onclick="closeModal('settingsModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-fields">
+          <label class="m-label">🦙 Ollama Local LLM (100% Free)</label>
+          <div class="url-row">
+            <input type="text" id="ollamaUrlInput" value="http://127.0.0.1:11434" placeholder="http://127.0.0.1:11434" />
+            <button type="button" class="btn-secondary btn-sm" onclick="testOllama()">Test</button>
+          </div>
+          <select id="ollamaModelSelect">
+            <option value="">Auto-pick installed model</option>
+          </select>
+          <p class="modal-note" id="ollamaStatusText">Install free at <a href="https://ollama.com/download" target="_blank">ollama.com</a> → run <code>ollama run llama3.2-vision</code> or <code>llama3.2</code>.</p>
+        </div>
+
+        <div class="divider"><span>AND / OR</span></div>
+
+        <div class="modal-fields">
+          <label class="m-label">✨ Google Gemini API Key (Optional Free Tier)</label>
+          <input type="password" id="geminiKeyInput" placeholder="AIzaSy... (optional)" />
+          <p class="modal-note">Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank">aistudio.google.com</a>.</p>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn-ghost" onclick="closeModal('settingsModal')">Close</button>
+        <button type="button" class="btn-publish" onclick="saveSettings()">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=5.2"></script>
+</body>
+</html>

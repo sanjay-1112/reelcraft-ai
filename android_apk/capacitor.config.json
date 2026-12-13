@@ -1,0 +1,12 @@
+{
+  "appId": "com.reelcraft.ai.studio",
+  "appName": "ReelCraft AI",
+  "webDir": "www",
+  "server": {
+    "url": "https://YOUR-FREE-HOST-OR-LOCAL-IP:8088",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}
