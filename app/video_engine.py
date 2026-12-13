@@ -1418,17 +1418,57 @@ def render_beautified_reel(
 
 
 
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB hard safety cap
+
+
+def _validate_public_url(raw_url: str) -> str:
+    """Block SSRF by ensuring URL is http(s) and does not resolve to private/loopback/internal IPs."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    clean = raw_url.strip()
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Please enter a valid http:// or https:// video URL.")
+
+    host = parsed.hostname.lower().strip(".")
+    if host in ("localhost", "0.0.0.0") or host.endswith(".local") or host.endswith(".internal"):
+        raise ValueError("Internal or local URLs are blocked for security.")
+
+    try:
+        addr_infos = socket.getaddrinfo(host, None)
+    except Exception:
+        raise ValueError("Could not resolve video URL host.")
+
+    for info in addr_infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ValueError("Private or internal IP addresses are blocked for security.")
+
+    return clean
+
+
 def download_video_from_url(video_url: str, job_id: str) -> Dict[str, Any]:
     """
     Download a video from YouTube (Shorts/Standard), Instagram, Facebook, TikTok, Vimeo,
     or any direct .mp4/.mov/.webm URL into UPLOADS_DIR for 1-Click Reel creation.
-    Returns {'path': Path, 'url': str, 'title': str, 'uploader': str}.
+    Includes SSRF IP validation and 100 MB max download size.
     """
     import httpx
 
-    clean_url = video_url.strip()
-    if not clean_url.startswith(("http://", "https://")):
-        raise ValueError("Please enter a valid http:// or https:// video URL.")
+    clean_url = _validate_public_url(video_url)
 
     # 1. Check if it's a direct video file URL (.mp4, .mov, .webm, .m4v)
     lower_path = clean_url.split("?")[0].lower()
@@ -1436,13 +1476,29 @@ def download_video_from_url(video_url: str, job_id: str) -> Dict[str, Any]:
         ext = Path(lower_path).suffix or ".mp4"
         out_name = f"{job_id}_url_raw{ext}"
         out_path = UPLOADS_DIR / out_name
-        with httpx.Client(timeout=60.0, follow_redirects=True) as client:
+        total_bytes = 0
+        with httpx.Client(timeout=60.0, follow_redirects=False) as client:
             with client.stream("GET", clean_url) as resp:
                 if resp.status_code >= 400:
                     raise RuntimeError(f"Failed to download video URL (HTTP {resp.status_code}).")
-                with open(out_path, "wb") as f:
-                    for chunk in resp.iter_bytes(chunk_size=65536):
-                        f.write(chunk)
+                if resp.is_redirect and resp.headers.get("location"):
+                    redirect_url = _validate_public_url(str(resp.next_request.url))
+                    with client.stream("GET", redirect_url) as r2:
+                        if r2.status_code >= 400:
+                            raise RuntimeError(f"Failed to download redirected video URL (HTTP {r2.status_code}).")
+                        with open(out_path, "wb") as f:
+                            for chunk in r2.iter_bytes(chunk_size=65536):
+                                total_bytes += len(chunk)
+                                if total_bytes > MAX_UPLOAD_BYTES:
+                                    raise RuntimeError("Video URL exceeds the 100 MB safety limit.")
+                                f.write(chunk)
+                else:
+                    with open(out_path, "wb") as f:
+                        for chunk in resp.iter_bytes(chunk_size=65536):
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_UPLOAD_BYTES:
+                                raise RuntimeError("Video URL exceeds the 100 MB safety limit.")
+                            f.write(chunk)
         if not out_path.exists() or out_path.stat().st_size < 1000:
             raise RuntimeError("Downloaded file was empty or not a valid video.")
         return {
@@ -1467,18 +1523,20 @@ def download_video_from_url(video_url: str, job_id: str) -> Dict[str, Any]:
         "quiet": True,
         "no_warnings": True,
         "merge_output_format": "mp4",
-        "max_filesize": 150 * 1024 * 1024,
+        "max_filesize": MAX_UPLOAD_BYTES,
     }
     if ffmpeg_exe:
-        import shutil
-        bin_dir = STORAGE_ROOT / "bin"
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        std_ffmpeg = bin_dir / "ffmpeg.exe"
-        if not std_ffmpeg.exists():
-            shutil.copy2(ffmpeg_exe, std_ffmpeg)
-        ydl_opts["ffmpeg_location"] = str(std_ffmpeg)
+        if os.name == "nt":
+            import shutil
+            bin_dir = STORAGE_ROOT / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            std_ffmpeg = bin_dir / "ffmpeg.exe"
+            if not std_ffmpeg.exists():
+                shutil.copy2(ffmpeg_exe, std_ffmpeg)
+            ydl_opts["ffmpeg_location"] = str(std_ffmpeg)
+        else:
+            ydl_opts["ffmpeg_location"] = str(ffmpeg_exe)
     else:
-        # Single-stream fallback if no ffmpeg is present
         ydl_opts["format"] = "best[ext=mp4]/best"
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:

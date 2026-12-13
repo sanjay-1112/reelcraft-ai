@@ -7,3 +7,5 @@ services:
     envVars:
       - key: PORT
         value: 8088
+      - key: PUBLIC_MODE
+        value: "true"

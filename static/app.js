@@ -72,6 +72,12 @@ async function loadConfig() {
   try {
     const res = await fetch("/api/config");
     const data = await res.json();
+    state.directIgEnabled = data.direct_ig_enabled !== false;
+    if (!state.directIgEnabled) {
+      document.getElementById("igConnectBtn")?.classList.add("hidden");
+      const pubBtn = document.getElementById("publishBtn");
+      if (pubBtn) pubBtn.textContent = "📲 Share to Instagram App";
+    }
     updateIgUI(data.direct_ig_session || { connected: false });
     updateOllamaUI(data.ollama || { available: false, models: [] });
     if (data.samples?.length) state.defaultSampleId = data.samples[0].id;
@@ -463,6 +469,10 @@ async function disconnectIg() {
 /* Publish with Confirmation & Live 0% → 100% Progress Bar */
 function onPublishClick() {
   if (!state.job || state.isPublishing) return;
+  if (state.directIgEnabled === false) {
+    shareToAndroidApp();
+    return;
+  }
   if (!state.igSession?.connected) {
     state.pendingPublish = true;
     openModal("igModal");

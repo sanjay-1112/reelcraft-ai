@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -33,6 +33,7 @@ from .instagram_service import (
 from .video_engine import (
     BEAUTIFY_PRESETS,
     FANCY_TEXT_STYLES,
+    MAX_UPLOAD_BYTES,
     MUSIC_DIR,
     STORAGE_ROOT,
     UPLOADS_DIR,
@@ -47,22 +48,60 @@ from .video_engine import (
 
 load_dotenv()
 
+PUBLIC_MODE = os.getenv("PUBLIC_MODE", "false").strip().lower() in ("1", "true", "yes")
+ALLOW_SHARED_IG_SESSION = os.getenv("ALLOW_SHARED_IG_SESSION", "false").strip().lower() in ("1", "true", "yes")
+DIRECT_IG_ENABLED = (not PUBLIC_MODE) or ALLOW_SHARED_IG_SESSION
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(
     title="ReelCraft AI — 1-Click Video to Instagram Reel for Creators, Singers & Small Businesses",
-    version="2.5.0",
+    version="2.6.0",
 )
+
+# Restrict CORS to known origins (Render URL / ALLOWED_ORIGINS / localhost)
+_raw_origins = os.getenv("ALLOWED_ORIGINS", "").strip()
+if _raw_origins:
+    _allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
+else:
+    _allowed_origins = ["http://127.0.0.1:8088", "http://localhost:8088"]
+    _render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if _render_url:
+        _allowed_origins.append(_render_url)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-App-Pin"],
 )
+
+# Security headers middleware
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    resp.headers["Permissions-Policy"] = "camera=(self), microphone=(self), geolocation=()"
+    return resp
+
+
+# Simple sliding-window per-IP rate limiter (prevents abuse on free cloud hosting)
+_RATE_BUCKETS: Dict[str, List[float]] = {}
+
+def _check_rate_limit(request: Request, max_hits: int = 20, window_sec: int = 300) -> None:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    client_ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
+    now = time.time()
+    hits = [t for t in _RATE_BUCKETS.get(client_ip, []) if now - t < window_sec]
+    if len(hits) >= max_hits:
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute and try again.")
+    hits.append(now)
+    _RATE_BUCKETS[client_ip] = hits
 
 app.mount("/media", StaticFiles(directory=str(STORAGE_ROOT)), name="media")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -227,21 +266,31 @@ async def get_config() -> Dict[str, Any]:
         "bgm_tracks": bgm_tracks,
         "samples": samples,
         "ollama": ollama_info,
-        "direct_ig_session": get_direct_ig_session(),
+        "public_mode": PUBLIC_MODE,
+        "direct_ig_enabled": DIRECT_IG_ENABLED,
+        "direct_ig_session": get_direct_ig_session() if DIRECT_IG_ENABLED else {"connected": False},
         "has_ffmpeg_audio": bool(get_ffmpeg_binary()),
         "has_env_gemini_key": bool(os.getenv("GEMINI_API_KEY")),
         "has_env_ig_credentials": bool(os.getenv("IG_USER_ID") and os.getenv("IG_ACCESS_TOKEN")),
-        "published_reels": load_published_reels(),
+        "published_reels": [] if PUBLIC_MODE else load_published_reels(),
     }
 
 
 @app.get("/api/instagram/status")
 async def ig_direct_status() -> Dict[str, Any]:
+    if not DIRECT_IG_ENABLED:
+        return {"connected": False, "disabled": True}
     return get_direct_ig_session()
 
 
 @app.post("/api/instagram/connect-direct")
-async def ig_connect_direct(req: DirectInstagramConnectRequest) -> Dict[str, Any]:
+async def ig_connect_direct(request: Request, req: DirectInstagramConnectRequest) -> Dict[str, Any]:
+    _check_rate_limit(request, max_hits=10, window_sec=300)
+    if not DIRECT_IG_ENABLED:
+        raise HTTPException(
+            status_code=403,
+            detail="Direct server login is disabled in public multi-user mode for your security. Please use Download or Share to Instagram App on your phone.",
+        )
     try:
         result = await connect_direct_instagram(
             username=req.username,
@@ -256,11 +305,14 @@ async def ig_connect_direct(req: DirectInstagramConnectRequest) -> Dict[str, Any
 
 @app.post("/api/instagram/disconnect-direct")
 async def ig_disconnect_direct() -> Dict[str, Any]:
+    if not DIRECT_IG_ENABLED:
+        return {"connected": False}
     return disconnect_direct_ig_session()
 
 
 @app.post("/api/one-click-magic")
 async def one_click_magic(
+    request: Request,
     file: Optional[UploadFile] = File(default=None),
     custom_audio_file: Optional[UploadFile] = File(default=None),
     video_url: str = Form(default=""),
@@ -290,6 +342,7 @@ async def one_click_magic(
     """
     1-Click Autopilot Pipeline with Bollywood/Hollywood Background Music & Multi-Version Suggestion.
     """
+    _check_rate_limit(request, max_hits=20, window_sec=300)
     t0 = time.time()
     job_id = f"reel_{uuid.uuid4().hex[:10]}"
 
@@ -301,23 +354,28 @@ async def one_click_magic(
     custom_audio_path: Optional[str] = None
 
     if custom_audio_file and custom_audio_file.filename:
+        audio_bytes = await custom_audio_file.read()
+        if len(audio_bytes) > 25 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Custom audio file exceeds 25 MB limit.")
         a_ext = Path(custom_audio_file.filename).suffix.lower() or ".mp3"
         if a_ext not in (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".mp4"):
             a_ext = ".mp3"
         saved_audio = MUSIC_DIR / f"{job_id}_custom_song{a_ext}"
         with open(saved_audio, "wb") as af:
-            af.write(await custom_audio_file.read())
+            af.write(audio_bytes)
         custom_audio_path = str(saved_audio)
         bgm_track_id = "custom"
 
     if file and file.filename:
+        content = await file.read()
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded video exceeds the 100 MB safety limit.")
         ext = Path(file.filename).suffix.lower() or ".mp4"
         if ext not in (".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v"):
             ext = ".mp4"
         saved_name = f"{job_id}_raw{ext}"
         video_path = UPLOADS_DIR / saved_name
         with open(video_path, "wb") as out_f:
-            content = await file.read()
             out_f.write(content)
         original_url = f"/media/uploads/{saved_name}"
         filename_hint = file.filename
@@ -736,7 +794,13 @@ async def rerender_reel(req: RerenderRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/publish")
-async def publish_endpoint(req: PublishRequest) -> Dict[str, Any]:
+async def publish_endpoint(request: Request, req: PublishRequest) -> Dict[str, Any]:
+    _check_rate_limit(request, max_hits=15, window_sec=300)
+    if not DIRECT_IG_ENABLED and not (req.ig_user_id and req.ig_access_token):
+        raise HTTPException(
+            status_code=403,
+            detail="Shared server-side Instagram upload is disabled in public mode for privacy. Tap Download Reel or Share to open Instagram directly on your phone.",
+        )
     job = JOBS_STORE.get(req.job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
